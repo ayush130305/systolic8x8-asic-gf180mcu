@@ -51,7 +51,10 @@ A full 8-row run takes about 24 clocks, roughly 1 us at 25 MHz.
 | wafer.space precheck | Passed |
 | Magic design rules | One rule flagged (`MSLOTMT.1`, wide metal), only on the 72 foundry bond pads. The precheck treats it as a warning |
 
-Not done yet: no FPGA or silicon test. [REPORT.md](REPORT.md) has the full numbers, open items, pinout and rebuild steps.
+Related work: my [TinyML-fpga](https://github.com/ayush130305/TinyML-fpga) engine, a separate design built on the same
+int8 multiply-accumulate and rescale idea, runs on a real FPGA. This chip's own RTL has been tested in simulation only.
+
+[REPORT.md](REPORT.md) has the full numbers, open items, pinout and rebuild steps.
 
 ## Files
 
