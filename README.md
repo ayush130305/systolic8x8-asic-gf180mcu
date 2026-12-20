@@ -4,11 +4,10 @@ A matrix-multiply accelerator for small neural networks, taken from Verilog to a
 **GlobalFoundries 180 nm open PDK** (GF180MCU). It has 64 multiply-accumulate (MAC) cells, takes int8 data, and is
 controlled over dual SPI. It is built for a wafer.space half slot.
 
-**Status: the layout is finished and passes wafer.space's precheck. It has not been submitted or made yet.
-I'm looking for a way to get it fabricated. If you can help, please open an issue.**
+**Status: the layout is finished and passes wafer.space's precheck. It has not been fabricated.**
 
 <p align="center">
-  <img src="renders/blocks.png" alt="Placed chip coloured by block: MAC array in blue, input FIFOs in green, output stage in orange, pads around the edge" width="760">
+  <img src="renders/full_die.png" alt="KLayout picture of the full chip: 72 pads around the edge, the logic in the centre, power stripes across it" width="760">
 </p>
 
 | | |
@@ -55,7 +54,7 @@ A full 8-row run takes about 24 clocks, roughly 1 us at 25 MHz.
 Not done yet: no FPGA or silicon test. [REPORT.md](REPORT.md) has the full numbers, open items, pinout and rebuild steps.
 
 <p align="center">
-  <img src="renders/gates_dark.png" alt="Close-up of the layout, 40 x 22 um: transistor gates in red, wires in blue, purple, green and orange" width="760">
+  <img src="renders/array_closeup.png" alt="KLayout close-up of the MAC array, 60 x 45 um" width="760">
 </p>
 
 ## Files
