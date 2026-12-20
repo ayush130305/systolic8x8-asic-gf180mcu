@@ -53,10 +53,6 @@ A full 8-row run takes about 24 clocks, roughly 1 us at 25 MHz.
 
 Not done yet: no FPGA or silicon test. [REPORT.md](REPORT.md) has the full numbers, open items, pinout and rebuild steps.
 
-<p align="center">
-  <img src="renders/array_closeup.png" alt="KLayout close-up of the MAC array, 60 x 45 um" width="760">
-</p>
-
 ## Files
 
 | Folder | What's in it |
