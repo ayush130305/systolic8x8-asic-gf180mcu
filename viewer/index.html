@@ -1,0 +1,154 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Live chip viewer</title>
+<style>
+:root{color-scheme:dark;--page:#0b0b0b;--surface:#191919;--ink:#efefef;--ink2:#9c9c9c;--line:#303030;--blue:#338ced}
+*{box-sizing:border-box}
+body{margin:0;background:var(--page);color:var(--ink);font:14px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif;height:100vh;display:grid;grid-template-rows:auto auto minmax(0,1fr);gap:10px;padding:12px}
+header{display:flex;flex-wrap:wrap;gap:8px 16px;align-items:center}h1{font-size:17px;margin:0}
+button{font:inherit;color:var(--ink);background:var(--surface);border:1px solid var(--line);border-radius:6px;padding:4px 10px;cursor:pointer}
+button:hover{border-color:#666}button[aria-pressed=true]{border-color:var(--blue);box-shadow:inset 0 0 0 1px var(--blue)}button:disabled{opacity:.45;cursor:default}
+:focus-visible{outline:2px solid var(--blue);outline-offset:2px}
+.right{margin-left:auto;color:var(--ink2)}.card{background:var(--surface);border:1px solid var(--line);border-radius:8px}
+#prog{padding:10px 14px}.prow{display:flex;gap:12px;align-items:baseline;flex-wrap:wrap}#pct{font-size:26px;font-weight:600}#now{font-size:15px}#why{color:var(--ink2)}
+.stages{display:flex;gap:3px;margin-top:8px}.stage{min-width:0}.bar{height:8px;border-radius:3px;background:#303030;overflow:hidden}.bar i{display:block;height:100%;background:var(--blue)}
+.stage span{display:block;font-size:12px;color:var(--ink2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+main{display:grid;grid-template-columns:minmax(0,1fr) 360px;gap:10px;min-height:0}
+#view{position:relative;overflow:hidden;min-height:340px;display:flex;flex-direction:column}
+#tools{display:flex;flex-wrap:wrap;gap:6px;padding:8px;border-bottom:1px solid var(--line);align-items:center}#tools button{padding:2px 8px;font-size:13px}#tools button[aria-pressed=false]{opacity:.5}
+.sw{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:6px}
+#stagebox{position:relative;flex:1;min-height:0}canvas{position:absolute;inset:0;width:100%;height:100%;cursor:grab;touch-action:none}
+#msg{position:absolute;inset:0;display:grid;place-items:center;color:var(--ink2);pointer-events:none;text-align:center;padding:20px}
+#tip{position:absolute;pointer-events:none;background:#000d;border:1px solid #555;border-radius:6px;padding:5px 8px;font-size:12px;display:none;white-space:nowrap;z-index:2}
+#cap{padding:6px 10px;border-top:1px solid var(--line);color:var(--ink2);font-size:12px}
+select{font:inherit;font-size:13px;background:var(--surface);color:var(--ink);border:1px solid var(--line);border-radius:6px;padding:2px 6px;max-width:210px}
+aside{display:flex;flex-direction:column;gap:10px;min-height:0}
+.tiles{display:grid;grid-template-columns:1fr 1fr;gap:1px;background:var(--line);overflow:hidden;flex:none}.tile{background:var(--surface);padding:6px 11px}.tile small,.tile em{color:var(--ink2);display:block;font-style:normal;font-size:12px}.tile b{font-size:17px;font-weight:600}
+.logc{flex:1;min-height:170px;display:flex;flex-direction:column}.logc nav{display:flex;flex-wrap:wrap;gap:5px;padding:7px;border-bottom:1px solid var(--line)}.logc nav button{padding:2px 7px;font-size:12.5px}
+#log{padding:8px 10px;overflow:auto;flex:1;font:11.5px/1.5 ui-monospace,Consolas,monospace;white-space:pre-wrap;word-break:break-word}
+#log table{width:100%;border-collapse:collapse;font:13px system-ui}#log td{padding:2px 4px;border-bottom:1px solid var(--line);font-variant-numeric:tabular-nums}#log td:last-child{text-align:right;white-space:nowrap}#log img{max-width:100%}
+@media(max-width:900px){body{height:auto}main{grid-template-columns:minmax(0,1fr)}#view{height:65vh}.logc{height:320px;flex:none}}
+</style></head><body>
+<header><h1>Live chip viewer</h1><div id="projects"></div><div class="right" id="machine"></div></header>
+<section id="prog" class="card"><div class="prow"><span id="pct">–</span><span id="now">Connecting…</span><span id="why"></span></div><div class="stages" id="stages"></div></section>
+<main><section id="view" class="card"><div id="tools"></div><div id="stagebox"><canvas id="c"></canvas><div id="msg">Waiting for the first layout…</div><div id="tip"></div></div><div id="cap"></div></section>
+<aside><div class="card tiles" id="tiles"></div><div class="card logc"><nav id="tabs"></nav><div id="log" tabindex="0"></div></div></aside></main>
+<script>
+const $ = i => document.getElementById(i);
+const esc = s => String(s).replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
+// Stage name and how many flow steps it covers (83 in total)
+const STAGES = [['Synthesis',12],['Floorplan',12],['Placement',9],['Clock',4],['Routing',18],['Timing',3],['Physical checks',25]];
+const WHY = {'yosys-synthesis':'Turning your Verilog into logic gates','openroad-floorplan':'Drawing the empty die','openroad-padring':'Placing the pads around the edge','openroad-generatepdn':'Building the power grid','openroad-globalplacementskipio':'Spreading the cells across the core','openroad-globalplacement':'Pulling connected cells together','openroad-repairdesignpostgpl':'Adding buffers to weak signals','openroad-detailedplacement':'Snapping cells into rows','openroad-cts':'Growing the clock tree','openroad-resizertimingpostcts':'Fixing timing after the clock tree','openroad-globalrouting':'Planning the wire paths','openroad-detailedrouting':'Drawing every wire','openroad-fillinsertion':'Filling the gaps between cells','openroad-rcx':'Measuring wire resistance and capacitance','openroad-stapostpnr':'Checking timing at every corner','openroad-irdropreport':'Checking voltage drop in the power grid','magic-streamout':'Writing the GDS with Magic','klayout-streamout':'Writing the GDS with KLayout','klayout-render':'Taking a picture of the chip','klayout-xor':'Comparing the two GDS files','klayout-antenna':'Checking for antenna damage risk','klayout-filler':'Adding dummy metal','klayout-density':'Checking metal density','magic-drc':'Design rule check with Magic','klayout-drc':'Design rule check with KLayout','magic-spiceextraction':'Reading the circuit back from the layout','netgen-lvs':'Checking the layout matches the netlist'};
+const CATS = [['Array (64 MACs)','#338ced'],['Input FIFOs','#00a888'],['Output stage','#e76624'],['SPI + control','#9887ef'],['Clock tree','#d28e05'],['Pads, buffers, other','#777777']];
+const MET = {1:'#5d8fb8',2:'#b8775d',3:'#6fae86',4:'#a98cc0',5:'#b5a35a'};
+const cat = g => g>=16?0 : g==6?1 : (g==7||g==8)?2 : (g==5||g==9)?3 : g==3?4 : 5;
+const gname = g => g>=16 ? `MAC cell, row ${(g-16)>>3}, column ${(g-16)&7}` : ['Other logic','Pad','Macro / chip ID','Clock tree','Antenna diode','SPI','Input FIFO','Requantizer','Output FIFO','Control'][g];
+const num = (v,d=0) => v==null ? '–' : Number(v).toLocaleString(undefined,{maximumFractionDigits:d,minimumFractionDigits:d});
+const dur = s => s<60 ? num(s,s<10?1:0)+' s' : `${Math.floor(s/60)}m ${Math.floor(s%60)}s`;
+let want=null, follow=true, S=null, L=null, loaded='', loading=false, show=CATS.map(()=>true), wiresOn=true, powerOn=false, tab='step';
+const cv=$('c'), cx=cv.getContext('2d'), cache=document.createElement('canvas');
+let view=null, cacheView=null, timer=0, anim=0, from=null, drag=null;
+
+// ---------- drawing ----------
+const color = g => cat(g)==0 ? ((((g-16)>>3)+((g-16)&7))&1 ? '#338ced' : '#1b64be') : CATS[cat(g)][1];
+function fit(){ const r=cv.getBoundingClientRect(),[a,b,c,d]=L.die,s=Math.min(r.width/(c-a),r.height/(d-b))*.97; view={s,x:r.width/2-(a+c)/2*s,y:r.height/2+(b+d)/2*s}; }
+function drawWires(ctx,power,W,H){
+  const {s,x:ox,y:oy}=view, paths={};
+  for(let i=0;i<L.wires;i++){ const l=L.wl[i]; if((l>10)!=power) continue;
+    const j=i*4,x1=ox+L.w[j]*s,y1=oy-L.w[j+1]*s,x2=ox+L.w[j+2]*s,y2=oy-L.w[j+3]*s;
+    if(Math.max(x1,x2)<0||Math.min(x1,x2)>W||Math.max(y1,y2)<0||Math.min(y1,y2)>H) continue;
+    const q=paths[l%10]||(paths[l%10]=new Path2D); q.moveTo(x1,y1); q.lineTo(x2,y2); }
+  ctx.globalAlpha = power ? .5 : Math.min(.8,.18+s*.12); ctx.lineWidth = power ? Math.max(.6,5*s) : Math.max(.4,.28*s);
+  for(const l in paths){ ctx.strokeStyle=MET[l]||'#888'; ctx.stroke(paths[l]); }
+  ctx.globalAlpha=1;
+}
+function paint(ctx,t){
+  const p=devicePixelRatio||1,{s,x:ox,y:oy}=view,W=cv.width/p,H=cv.height/p,[a,b,c,d]=L.die;
+  ctx.setTransform(p,0,0,p,0,0); ctx.clearRect(0,0,W,H);
+  ctx.fillStyle='#101010'; ctx.fillRect(ox+a*s,oy-d*s,(c-a)*s,(d-b)*s); ctx.strokeStyle='#666'; ctx.strokeRect(ox+a*s,oy-d*s,(c-a)*s,(d-b)*s);
+  if(powerOn) drawWires(ctx,true,W,H);
+  const gap=s>3?.12*s:0;
+  for(let i=0;i<L.cells;i++){ const g=L.m[i*2]; if(!show[cat(g)]) continue;
+    const j=i*4; let X=L.c[j],Y=L.c[j+1];
+    if(t<1&&from){ const f=from.get(L.id[i]); if(f){ X=f[0]+(X-f[0])*t; Y=f[1]+(Y-f[1])*t; } }
+    const w=L.c[j+2]*s,h=L.c[j+3]*s,x=ox+X*s,y=oy-Y*s-h;
+    if(x>W||y>H||x+w<0||y+h<0) continue;
+    if(g==1||g==2){ ctx.strokeStyle='#777'; ctx.fillStyle='#262626'; ctx.fillRect(x,y,w,h); if(Math.min(w,h)>5) ctx.strokeRect(x,y,w,h); }
+    else { ctx.fillStyle=color(g); ctx.fillRect(x,y,Math.max(w-gap,.7),Math.max(h-gap,.7)); } }
+  if(wiresOn&&t>=1) drawWires(ctx,false,W,H);
+}
+function redraw(t=1){ if(!L) return; const r=cv.getBoundingClientRect(),p=devicePixelRatio||1; if(!r.width||!r.height) return;
+  cv.width=cache.width=Math.round(r.width*p); cv.height=cache.height=Math.round(r.height*p);
+  if(!view) fit(); paint(cache.getContext('2d'),t); cacheView={...view}; blit(); }
+function blit(){ if(!cacheView) return; const p=devicePixelRatio||1,k=view.s/cacheView.s;
+  cx.setTransform(1,0,0,1,0,0); cx.clearRect(0,0,cv.width,cv.height);
+  cx.setTransform(k,0,0,k,(view.x-cacheView.x*k)*p,(view.y-cacheView.y*k)*p); cx.drawImage(cache,0,0); }
+function soon(){ blit(); clearTimeout(timer); timer=setTimeout(()=>redraw(),110); }
+function animate(){ cancelAnimationFrame(anim);
+  if(!from||document.hidden||matchMedia('(prefers-reduced-motion:reduce)').matches){ from=null; redraw(); return; }
+  const t0=performance.now(), f=n=>{ const t=Math.max(0,Math.min(1,(n-t0)/1400)); redraw(t*t*(3-2*t)); if(t<1) anim=requestAnimationFrame(f); else from=null; };
+  anim=requestAnimationFrame(f); }
+
+async function load(step){
+  const pre=S.project+'/'+S.run+'/', key=pre+step; if(key==loaded||loading) return;
+  loading=true; $('cap').textContent='Reading layout…';
+  try{
+    const r=await fetch(`/api/layout?project=${S.project}&run=${S.run}&step=${step}`); if(!r.ok) throw new Error(r.status);
+    const b=await r.arrayBuffer(), n=new DataView(b).getUint32(0), h=JSON.parse(new TextDecoder().decode(new Uint8Array(b,4,n)));
+    let o=4+n; const take=(T,k)=>{ const a=new T(b,o,k); o+=a.byteLength; return a; };
+    const N={...h}; N.c=take(Float32Array,h.cells*4); N.m=take(Uint16Array,h.cells*2); N.id=take(Uint32Array,h.cells); N.w=take(Float32Array,h.wires*4); N.wl=take(Uint8Array,h.wires);
+    from=null;
+    if(L&&loaded.startsWith(pre)&&L.cells&&h.cells<160000){ from=new Map; for(let i=0;i<L.cells;i++) from.set(L.id[i],[L.c[i*4],L.c[i*4+1]]); }
+    if(!L||String(L.die)!=String(N.die)) view=null;
+    L=N; L.step=step; loaded=key; $('msg').textContent=''; animate();
+    $('cap').textContent=`Layout after ${step.replace(/^\d+-/,'').replace(/-/g,' ')} · ${num(L.cells)} cells and ${num(L.wires)} wire segments · filler cells hidden. Scroll to zoom, drag to move, hover to identify. Colors are inferred from wire names and connections.`;
+  }catch(e){ $('cap').textContent='Could not read this layout yet, retrying…'; } finally{ loading=false; }
+}
+
+cv.addEventListener('wheel',e=>{ if(!view) return; e.preventDefault(); const r=cv.getBoundingClientRect(),x=e.clientX-r.left,y=e.clientY-r.top,k=Math.exp(-e.deltaY*.0015); view.x=x-(x-view.x)*k; view.y=y-(y-view.y)*k; view.s*=k; soon(); },{passive:false});
+cv.addEventListener('pointerdown',e=>{ drag=[e.clientX,e.clientY]; cv.setPointerCapture(e.pointerId); });
+cv.addEventListener('pointerup',()=>drag=null); cv.addEventListener('pointercancel',()=>drag=null);
+cv.addEventListener('pointerleave',()=>$('tip').style.display='none');
+cv.addEventListener('pointermove',e=>{
+  if(!view||!L) return; const t=$('tip');
+  if(drag){ view.x+=e.clientX-drag[0]; view.y+=e.clientY-drag[1]; drag=[e.clientX,e.clientY]; t.style.display='none'; soon(); return; }
+  const r=cv.getBoundingClientRect(),px=e.clientX-r.left,py=e.clientY-r.top,X=(px-view.x)/view.s,Y=(view.y-py)/view.s,pad=2/view.s; let hit=-1;
+  for(let i=0;i<L.cells;i++){ const j=i*4; if(X>=L.c[j]-pad&&X<=L.c[j]+L.c[j+2]+pad&&Y>=L.c[j+1]-pad&&Y<=L.c[j+1]+L.c[j+3]+pad&&show[cat(L.m[i*2])]) hit=i; }
+  if(hit<0){ t.style.display='none'; return; }
+  t.innerHTML=`<b>${esc(gname(L.m[hit*2]))}</b><br>${esc(L.masters[L.m[hit*2+1]].replace(/^gf180mcu_\w+?__/,''))}`; t.style.display='block';
+  t.style.left=Math.min(px+14,r.width-t.offsetWidth-6)+'px'; t.style.top=Math.min(py+14,r.height-t.offsetHeight-6)+'px';
+});
+
+// ---------- panels ----------
+function tools(){ const t=$('tools'); t.innerHTML='';
+  const b=(h,on,f)=>{ const e=document.createElement('button'); e.innerHTML=h; if(on!=null) e.setAttribute('aria-pressed',on); e.onclick=()=>{ f(); tools(); redraw(); }; t.append(e); };
+  CATS.forEach((c,i)=>b(`<span class="sw" style="background:${c[1]}"></span>${c[0]}`,show[i],()=>show[i]=!show[i]));
+  b('Wires',wiresOn,()=>wiresOn=!wiresOn); b('Power grid',powerOn,()=>powerOn=!powerOn); b('Fit',null,()=>view=null);
+  const s=document.createElement('select'); s.id='pick'; s.setAttribute('aria-label','Layout step'); s.onchange=()=>{ follow=s.value==''; const v=s.value; s.blur(); follow?tick():load(v); }; t.append(s); picker(); }
+function picker(){ const s=$('pick'); if(!s||!S||!S.steps||document.activeElement==s) return;
+  s.innerHTML='<option value="">Follow live</option>'+S.steps.filter(x=>x.layout&&x.done).map(x=>`<option value="${x.id}">${x.num}. ${x.slug.replace(/^(openroad|odb)-/,'')}</option>`).join(''); s.value=follow?'':(loaded.split('/')[2]||''); }
+function tiles(){ const m=S.metrics||{},A=m.design__instance__area__stdcell;
+  const chk=k=>m[k]==null?['–','not run yet']:[num(m[k]),m[k]==0?'✓ clean':'⚠ needs a look'], sl=k=>m[k]==null?['–','not measured yet']:[num(m[k],2)+' ns',m[k]>=0?'✓ met':'✕ violated'];
+  const T=[['Cells',num(m.design__instance__count__stdcell),'tap and filler included'],['Cell area',A==null?'–':num(A/1e6,2)+' mm²',''],['Setup slack',...sl('timing__setup__ws')],['Hold slack',...sl('timing__hold__ws')],['Wire length',m.route__wirelength==null?'–':num(m.route__wirelength/1e6,2)+' m',''],['Power',m.power__total==null?'–':num(m.power__total*1000,1)+' mW','tool estimate'],['DRC (KLayout)',...chk('klayout__drc_error__count')],['LVS',...chk('design__lvs_error__count')]];
+  $('tiles').innerHTML=T.map(t=>`<div class="tile"><small>${t[0]}</small><b>${t[1]}</b><em>${t[2]||'&nbsp;'}</em></div>`).join(''); }
+function logs(){ const l=$('log'); $('tabs').innerHTML='';
+  [['step','This step'],['flow','Flow log'],['steps','Steps'],['tests','Chip tests'],['img','Picture']].forEach(([k,n])=>{ const b=document.createElement('button'); b.textContent=n; b.setAttribute('aria-pressed',tab==k); b.disabled=(k=='img'&&!S.image)||(k=='tests'&&!S.gl.length); b.onclick=()=>{ tab=k; l.dataset.k=''; logs(); }; $('tabs').append(b); });
+  const key=tab+S.project+S.run, fresh=l.dataset.k!=key, end=fresh||l.scrollHeight-l.scrollTop-l.clientHeight<40; l.dataset.k=key;
+  if(tab=='img'){ if(fresh) l.innerHTML=S.image?`<img alt="Rendered chip layout" src="/api/image?project=${S.project}">`:'No picture yet.'; return; }
+  const h = tab=='steps' ? '<table>'+S.steps.map((s,i)=>`<tr><td>${s.done?'✓':i<S.steps.length-1?'stopped':S.alive?'▶':'✕'} ${s.num}</td><td>${esc(s.slug)}</td><td>${s.secs==null?'':dur(s.secs)}</td></tr>`).join('')+'</table>' : esc((tab=='flow'?S.flow_log:tab=='tests'?S.gl:S.step_log).join('\n'))||'This step has not logged anything yet.';
+  if(l.dataset.h!=h){ l.dataset.h=h; l.innerHTML=h; if(end) l.scrollTop=l.scrollHeight; } else if(fresh){ l.innerHTML=h; l.scrollTop=l.scrollHeight; } }
+function head(){ const pr=$('projects'); pr.innerHTML='';
+  for(const [k,p] of Object.entries(S.projects)){ const b=document.createElement('button'); b.textContent=p.label+(p.live?' ● live':p.available?'':' (waiting)'); b.disabled=!p.available; b.setAttribute('aria-pressed',S.project==k); b.style.marginRight='6px'; b.onclick=()=>{ want=k; follow=true; tick(); }; pr.append(b); }
+  const m=S.machine; if(m.mem_total) $('machine').textContent=`CPU ${m.cpu}% · memory ${num(m.mem_used,1)} of ${num(m.mem_total,1)} GB · updates every 2 s`;
+  if(!S.project) return; const c=S.steps[S.steps.length-1]; $('pct').textContent=Math.floor(100*S.done/S.total)+'%';
+  $('now').textContent = S.finished?'✓ Flow finished' : !c?'Starting…' : S.alive?(WHY[c.slug]||c.slug.replace(/-/g,' ')) : '✕ Stopped at '+c.slug;
+  $('why').textContent = c?`step ${S.done} of ${S.total}`+(S.alive&&!c.done?` · ${dur(Math.max(0,S.now-c.start))} on this step`:'')+(S.alive?' · counts steps, not time':''):'';
+  let a=0; $('stages').innerHTML=STAGES.map(([n,k])=>{ const f=Math.max(0,Math.min(1,(S.done-a)/k)); a+=k; return `<div class="stage" style="flex:${Math.max(k,7)} 1 0"><div class="bar"><i style="width:${f*100}%"></i></div><span>${f>=1?'✓ ':''}${n}</span></div>`; }).join(''); }
+let busy=false;
+async function tick(){ if(busy) return; busy=true;
+  try{ S=await(await fetch('/api/status'+(want?'?project='+want:''))).json(); head(); if(!S.project) return;
+    if(loaded&&!loaded.startsWith(S.project+'/'+S.run+'/')){ L=null; loaded=''; follow=true; view=cacheView=null; cx.setTransform(1,0,0,1,0,0); cx.clearRect(0,0,cv.width,cv.height); $('msg').textContent='Waiting for the first layout…'; $('cap').textContent=''; }
+    tiles(); logs(); picker(); if(follow){ const o=S.steps.filter(s=>s.layout&&s.done); if(o.length) load(o[o.length-1].id); }
+  }catch(e){ console.error(e); $('now').textContent='Lost contact with the viewer server, retrying…'; } finally{ busy=false; } }
+tools(); tick(); setInterval(tick,2000);
+new ResizeObserver(()=>{ if(L){ view=null; redraw(); } }).observe($('stagebox'));
+</script></body></html>

@@ -1,0 +1,507 @@
+diff --git a/Makefile b/Makefile
+index b27b0a9..1d18502 100644
+--- a/Makefile
++++ b/Makefile
+@@ -3,7 +3,7 @@ MAKEFILE_DIR := $(shell dirname $(realpath $(firstword $(MAKEFILE_LIST))))
+ RUN_TAG = $(shell ls librelane/runs/ | tail -n 1)
+ TOP = chip_top
+ 
+-PDK_ROOT ?= $(MAKEFILE_DIR)/gf180mcu
++PDK_ROOT ?= $(MAKEFILE_DIR)/../gf180mcu-project-template/gf180mcu
+ PDK ?= gf180mcuD
+ PDK_COMMIT ?= 354ca965b3ea7bc881dc849e27f00d1e1d7a2376
+ 
+@@ -45,7 +45,7 @@ else
+ endif
+ 
+ AVAILABLE_SLOTS = 1x1 0p5x1 1x0p5 0p5x0p5
+-DEFAULT_SLOT = 1x1
++DEFAULT_SLOT = 1x0p5
+ 
+ # Slot can be any of AVAILABLE_SLOTS
+ SLOT ?= $(DEFAULT_SLOT)
+@@ -134,3 +134,20 @@ sim-gl: clone-pdk defines ## Run gate-level simulation with cocotb (after copy-f
+ sim-view: ## View simulation waveforms in GTKWave
+ 	gtkwave cocotb/sim_build/chip_top.fst
+ .PHONY: sim-view
++
++# Pad and custom IP models shared by the SPI testbench runs
++SPI_LIBS = $(PDK_ROOT)/$(PDK)/libs.ref/$(PAD)/verilog/$(PAD).v $(foreach m,logo marker qrcode_id shuttle_id project_id,ip/gf180mcu_ws_ip__$(m)/vh/gf180mcu_ws_ip__$(m).v)
++SPI_OPTS = -g2012 -DCHIP_TOP -DPAD_$(PAD) -D$(SLOT_DEFINE) -D$(SRAM_DEFINE) -Isrc -P tb_systolic_top.N=8
++SCL_V = $(PDK_ROOT)/$(PDK)/libs.ref/$(SCL)/verilog
++
++sim-spi: defines ## Run the SPI testbench on the RTL through the pads
++	mkdir -p sim_build
++	iverilog $(SPI_OPTS) -o sim_build/spi_rtl tb/*.v tb/chip_dut.sv src/chip_top.sv src/chip_core.sv src/*.v $(SPI_LIBS)
++	vvp sim_build/spi_rtl
++.PHONY: sim-spi
++
++sim-spi-gl: defines ## Run the SPI testbench on the final gate-level netlist
++	mkdir -p sim_build
++	iverilog $(SPI_OPTS) -DFUNCTIONAL -DUSE_POWER_PINS -o sim_build/spi_gl tb/*.v tb/chip_dut.sv final/pnl/chip_top.pnl.v $(SCL_V)/$(SCL).v $(SCL_V)/primitives.v $(SPI_LIBS)
++	vvp sim_build/spi_gl
++.PHONY: sim-spi-gl
+diff --git a/cocotb/chip_top_tb.py b/cocotb/chip_top_tb.py
+index 727d124..523908e 100644
+--- a/cocotb/chip_top_tb.py
++++ b/cocotb/chip_top_tb.py
+@@ -20,7 +20,7 @@ pad = os.getenv("PAD", "gf180mcu_fd_io")
+ sram = os.getenv("SRAM", "gf180mcu_fd_ip_sram")
+ slot = os.getenv("SLOT", "1x1")
+ 
+-hdl_toplevel = "chip_top"
++hdl_toplevel = "chip_tb"
+ 
+ async def set_defaults(dut):
+     dut.input_PAD.value = 0
+@@ -56,37 +56,66 @@ async def start_up(dut):
+ 
+ 
+ @cocotb.test()
+-async def test_counter(dut):
+-    """Run the counter test"""
+-
+-    # Create a logger for this testbench
+-    logger = logging.getLogger("my_testbench")
+-
+-    logger.info("Startup sequence...")
+-
+-    # Start up
+-    await start_up(dut)
+-
+-    logger.info("Running the test...")
+-
+-    # Wait for some time...
+-    await ClockCycles(dut.clk_PAD, 10)
+-
+-    # Please note that cocotb cannpt write to individual bits of a vector.
+-    # If you need to write to individual bits, you can separate e.g. the 
+-    # bidir_PAD vector into individual bits through a tb wrapper.
+-    # Even better, use individual pad names for each bit.
+-
+-    # Start the counter by setting all inputs to 1
+-    dut.input_PAD.value = -1
+-
+-    # Wait for a number of clock cycles
+-    await ClockCycles(dut.clk_PAD, 100)
+-
+-    # Check the end result of the counter
+-    assert dut.bidir_PAD.value == 100 - 1
+-
+-    logger.info("Done!")
++async def test_matmul(dut):
++    """Load one weight and one input matrix over SPI and compare with a Python golden model"""
++    n, m, shift = 8, 8, 7
++    rng = random.Random(1)
++    half = 200  # ns, SPI half period: clk/20 at 50 MHz
++
++    def s8(v):
++        return v - 256 if v > 127 else v
++
++    async def byte(tx=None):
++        """Shift one byte, single lane: host sends on IO0 or reads IO1"""
++        rx = 0
++        dut.host_oe.value = 0 if tx is None else 1
++        for i in range(7, -1, -1):
++            if tx is not None:
++                dut.host_io.value = (tx >> i) & 1
++            await Timer(half, "ns")
++            dut.sclk.value = 1
++            if tx is None:
++                rx = (rx << 1) | int(dut.miso.value)
++            await Timer(half, "ns")
++            dut.sclk.value = 0
++        return rx
++
++    async def xfer(cmd, payload=(), read=0):
++        """One SPI transaction: command byte, then payload or read-back"""
++        dut.cs_n.value = 0
++        await Timer(half, "ns")
++        await byte(cmd)
++        for b in payload:
++            await byte(b & 0xFF)
++        out = [s8(await byte()) for _ in range(read)]
++        await Timer(half, "ns")
++        dut.cs_n.value = 1
++        dut.host_oe.value = 0
++        await Timer(2 * half, "ns")
++        return out
++
++    # Idle lines, power and clock up, then reset
++    dut.sclk.value = 0
++    dut.cs_n.value = 1
++    dut.host_io.value = 0
++    dut.host_oe.value = 0
++    await start_clock(dut.clk)
++    await reset(dut.rst_n)
++    await Timer(200, "ns")
++
++    w = [[rng.randint(-128, 127) for _ in range(n)] for _ in range(n)]
++    x = [[rng.randint(-128, 127) for _ in range(n)] for _ in range(m)]
++    golden = [max(-128, min(127, sum(x[i][r] * w[r][c] for r in range(n)) >> shift))
++              for i in range(m) for c in range(n)]
++
++    await xfer(0x05, [shift])
++    await xfer(0x01, [v for row in w for v in row])
++    await xfer(0x02, [v for row in x for v in row])
++    await xfer(0x03)
++    await Timer(2000, "ns")
++    assert dut.done.value == 1, "done never rose"
++    got = await xfer(0x04, read=m * n)
++    assert got == golden, f"got {got}\nexpected {golden}"
+ 
+ 
+ def chip_top_runner():
+@@ -110,20 +139,22 @@ def chip_top_runner():
+             sources.append(Path(pdk_root) / pdk / "libs.ref" / scl / "verilog" / "primitives.v")
+ 
+         # We use the powered netlist
+-        sources.append(proj_path / f"../final/pnl/{hdl_toplevel}.pnl.v")
++        sources.append(proj_path / f"../final/pnl/chip_top.pnl.v")
+ 
+         defines.update({"FUNCTIONAL": True, "USE_POWER_PINS": True})
+     else:
+         sources.append(proj_path / "../src/chip_top.sv")
+         sources.append(proj_path / "../src/chip_core.sv")
++        sources += sorted((proj_path / "../src").glob("*.v"))
+ 
+     sources += [
++        # Testbench wrappers
++        proj_path / "../tb/chip_tb.sv",
++        proj_path / "../tb/chip_dut.sv",
++
+         # IO pad models
+         Path(pdk_root) / pdk / f"libs.ref/{pad}/verilog/{pad}.v",
+         
+-        # SRAM macros
+-        Path(pdk_root) / pdk / f"libs.ref/{sram}/verilog/{sram}__sram512x8m8wm1.v",
+-        
+         # Custom IP
+         proj_path / "../ip/gf180mcu_ws_ip__logo/vh/gf180mcu_ws_ip__logo.v",
+         proj_path / "../ip/gf180mcu_ws_ip__marker/vh/gf180mcu_ws_ip__marker.v",
+diff --git a/librelane/config.yaml b/librelane/config.yaml
+index 1f6fda3..e4696b3 100644
+--- a/librelane/config.yaml
++++ b/librelane/config.yaml
+@@ -3,6 +3,14 @@ meta:
+   flow: Chip
+   substituting_steps:
+ 
++    # Interim timing reports only: they crash with several PNR_CORNERS.
++    # Sign-off timing (OpenROAD.STAPostPNR) still runs at all nine corners.
++    # Listed last to first because the flow renumbers them after each removal.
++    OpenROAD.STAMidPNR-3: null
++    OpenROAD.STAMidPNR-2: null
++    OpenROAD.STAMidPNR-1: null
++    OpenROAD.STAMidPNR: null
++
+     # Render the layout after sealring insertion
+     KLayout.Render: null
+     +KLayout.SealRing: KLayout.Render
+@@ -32,6 +40,13 @@ DESIGN_NAME: chip_top
+ VERILOG_FILES:
+ - dir::../src/chip_top.sv
+ - dir::../src/chip_core.sv
++- dir::../src/systolic_top.v
++- dir::../src/systolic_array.v
++- dir::../src/pe.v
++- dir::../src/sync_fifo.v
++- dir::../src/requant.v
++- dir::../src/spi_dual_slave.v
++- dir::../src/reset_sync.v
+ 
+ # Enable plugin for better SystemVerilog support
+ # USE_SLANG: True
+@@ -169,14 +184,34 @@ KLAYOUT_DRC_THREADS: 1
+ KLAYOUT_DRC_OPTIONS:
+   decks: "all,-antenna,-density,-cup" # disable CUP for now
+   variant: ref::$PDK
+-  workers: max
++  workers: 4
+ 
+ KLAYOUT_DENSITY_OPTIONS:
+   decks: "density"
+   variant: ref::$PDK
+-  workers: max
++  workers: 4
+ 
+ KLAYOUT_ANTENNA_OPTIONS:
+   decks: "antenna"
+   variant: ref::$PDK
+-  workers: max
++  workers: 4
++
++# Delay cells were being picked as plain buffers on critical paths (about 2.4 ns each at the slow corner)
++EXTRA_EXCLUDED_CELLS:
++- gf180mcu_fd_sc_mcu7t5v0__dly*
++
++# Optimize at the slow and fast corners too, not only typical
++PNR_CORNERS:
++- nom_tt_025C_5v00
++- max_ss_125C_4v50
++- min_ff_n40C_5v50
++
++# Repair slow edges and overloaded nets again once global routes are known
++RUN_POST_GRT_DESIGN_REPAIR: True
++GRT_DESIGN_REPAIR_MAX_SLEW_PCT: 30
++GRT_DESIGN_REPAIR_MAX_CAP_PCT: 30
++
++# Then win back the timing that the repair costs, and aim for real margin
++RUN_POST_GRT_RESIZER_TIMING: True
++PL_RESIZER_SETUP_SLACK_MARGIN: 1.5
++GRT_RESIZER_SETUP_SLACK_MARGIN: 3.0
+diff --git a/librelane/macros/macros_5v.yaml b/librelane/macros/macros_5v.yaml
+index 6f849ac..7e48cb0 100644
+--- a/librelane/macros/macros_5v.yaml
++++ b/librelane/macros/macros_5v.yaml
+@@ -77,33 +77,3 @@ MACROS:
+       wafer_space_logo:
+         location: [26, "expr::$DIE_AREA[3] - 169.25"]
+         orientation: N
+-
+-  # 5V SRAM
+-  gf180mcu_fd_ip_sram__sram512x8m8wm1:
+-    gds:
+-      - pdk_dir::libs.ref/gf180mcu_fd_ip_sram/gds/gf180mcu_fd_ip_sram__sram512x8m8wm1.gds
+-    lef:
+-      - pdk_dir::libs.ref/gf180mcu_fd_ip_sram/lef/gf180mcu_fd_ip_sram__sram512x8m8wm1.lef
+-    vh:
+-      - pdk_dir::libs.ref/gf180mcu_fd_ip_sram/verilog/gf180mcu_fd_ip_sram__sram512x8m8wm1__blackbox_pp.v
+-    lib:
+-      "*_tt_025C_5v00":
+-        - pdk_dir::libs.ref/gf180mcu_fd_ip_sram/lib/gf180mcu_fd_ip_sram__sram512x8m8wm1__tt_025C_5v00.lib
+-      "*_ff_n40C_5v50":
+-        - pdk_dir::libs.ref/gf180mcu_fd_ip_sram/lib/gf180mcu_fd_ip_sram__sram512x8m8wm1__ff_n40C_5v50.lib
+-      "*_ss_125C_4v50":
+-        - pdk_dir::libs.ref/gf180mcu_fd_ip_sram/lib/gf180mcu_fd_ip_sram__sram512x8m8wm1__ss_125C_4v50.lib
+-    instances:
+-      # Make sure to specify the SRAMs in pdn_cfg.tcl
+-      i_chip_core.sram_0:
+-        location: [490, 500]
+-        orientation: N
+-      i_chip_core.sram_1:
+-        location: [970, 500]
+-        orientation: E
+-
+-# This is an alternative method compared to
+-# specifying the power connections in the RTL
+-PDN_MACRO_CONNECTIONS:
+-- "i_chip_core.sram_0 VDD VSS VDD VSS"
+-- "i_chip_core.sram_1 VDD VSS VDD VSS"
+diff --git a/librelane/pdn/pdn_cfg.tcl b/librelane/pdn/pdn_cfg.tcl
+index 7a54e1f..c131900 100644
+--- a/librelane/pdn/pdn_cfg.tcl
++++ b/librelane/pdn/pdn_cfg.tcl
+@@ -190,28 +190,3 @@ if { $::env(PDN_CORE_RING) == 1 } {
+         throw APPLICATION "PDN_CORE_RING cannot be used when PDN_MULTILAYER is set to false."
+     }
+ }
+-
+-define_pdn_grid \
+-    -macro \
+-    -default \
+-    -name macro \
+-    -starts_with POWER \
+-    -halo "$::env(PDN_HORIZONTAL_HALO) $::env(PDN_VERTICAL_HALO)"
+-
+-add_pdn_connect \
+-    -grid macro \
+-    -layers "$::env(PDN_VERTICAL_LAYER) $::env(PDN_HORIZONTAL_LAYER)"
+-
+-puts "$::env(SRAM_DEFINE)"
+-if { [info exists ::env(SRAM_DEFINE)] } {
+-    if {$::env(SRAM_DEFINE) == "SRAM_gf180mcu_ocd_ip_sram"} {
+-        # Config for 3V3 SRAM
+-        source [file join [file dirname [info script]] "pdn_3v3_sram.tcl"]
+-    } else {
+-        # Config for 5V SRAM
+-        source [file join [file dirname [info script]] "pdn_5v_sram.tcl"]
+-    }
+-} else {
+-    # Config for 5V SRAM
+-    source [file join [file dirname [info script]] "pdn_5v_sram.tcl"]
+-}
+diff --git a/src/chip_core.sv b/src/chip_core.sv
+index 520150a..345d400 100644
+--- a/src/chip_core.sv
++++ b/src/chip_core.sv
+@@ -1,101 +1,91 @@
+-// SPDX-FileCopyrightText: © 2025 XXX Authors
+-// SPDX-License-Identifier: Apache-2.0
++// Chip core for the wafer.space padring: connects the 8x8 systolic accelerator to the pads
++// Pad map: input[0]=spi_sclk, input[1]=spi_cs_n, bidir[0]=spi_io0, bidir[1]=spi_io1, bidir[2]=done, bidir[3]=busy
+ 
+ `default_nettype none
+ 
+ module chip_core #(
+-    parameter NUM_INPUT_PADS,
+-    parameter NUM_BIDIR_PADS,
+-    parameter NUM_ANALOG_PADS
+-    )(
++    parameter NUM_INPUT_PADS,    // number of input-only pads
++    parameter NUM_BIDIR_PADS,    // number of bidirectional pads
++    parameter NUM_ANALOG_PADS    // number of analog pads
++) (
+     `ifdef USE_POWER_PINS
+-    inout  wire VDD,
+-    inout  wire VSS,
++    inout  wire VDD,                              // core supply
++    inout  wire VSS,                              // core ground
+     `endif
+-    
+-    input  wire clk,       // clock
+-    input  wire rst_n,     // reset (active low)
+-    
+-    input  wire [NUM_INPUT_PADS-1:0] input_in,   // Input value
+-    output wire [NUM_INPUT_PADS-1:0] input_pu,   // Pull-up
+-    output wire [NUM_INPUT_PADS-1:0] input_pd,   // Pull-down
+-
+-    input  wire [NUM_BIDIR_PADS-1:0] bidir_in,   // Input value
+-    output wire [NUM_BIDIR_PADS-1:0] bidir_out,  // Output value
+-    output wire [NUM_BIDIR_PADS-1:0] bidir_oe,   // Output enable
+-    output wire [NUM_BIDIR_PADS-1:0] bidir_cs,   // Input type (0=CMOS Buffer, 1=Schmitt Trigger)
+-    output wire [NUM_BIDIR_PADS-1:0] bidir_sl,   // Slew rate (0=fast, 1=slow)
+-    output wire [NUM_BIDIR_PADS-1:0] bidir_ie,   // Input enable
+-    output wire [NUM_BIDIR_PADS-1:0] bidir_pu,   // Pull-up
+-    output wire [NUM_BIDIR_PADS-1:0] bidir_pd,   // Pull-down
+-
+-    inout  wire [NUM_ANALOG_PADS-1:0] analog  // Analog
++    input  wire clk,                              // system clock from the clk pad
++    input  wire rst_n,                            // active-low asynchronous reset from the pad
++    input  wire [NUM_INPUT_PADS-1:0] input_in,    // input pad values
++    output wire [NUM_INPUT_PADS-1:0] input_pu,    // input pad pull-up enables
++    output wire [NUM_INPUT_PADS-1:0] input_pd,    // input pad pull-down enables
++    input  wire [NUM_BIDIR_PADS-1:0] bidir_in,    // bidirectional pad input values
++    output wire [NUM_BIDIR_PADS-1:0] bidir_out,   // bidirectional pad output values
++    output wire [NUM_BIDIR_PADS-1:0] bidir_oe,    // output enables
++    output wire [NUM_BIDIR_PADS-1:0] bidir_cs,    // input type (1 = Schmitt trigger)
++    output wire [NUM_BIDIR_PADS-1:0] bidir_sl,    // slew rate (1 = slow)
++    output wire [NUM_BIDIR_PADS-1:0] bidir_ie,    // input enables
++    output wire [NUM_BIDIR_PADS-1:0] bidir_pu,    // pull-up enables
++    output wire [NUM_BIDIR_PADS-1:0] bidir_pd,    // pull-down enables
++    inout  wire [NUM_ANALOG_PADS-1:0] analog      // analog pads, unused
+ );
+ 
+-    // See here for usage: https://gf180mcu-pdk.readthedocs.io/en/latest/IPs/IO/gf180mcu_fd_io/digital.html
+-    
+-    // Disable pull-up and pull-down for input
+-    assign input_pu = '0;
+-    assign input_pd = '0;
+-
+-    // Set the bidir as output
+-    assign bidir_oe = '1;
+-    assign bidir_cs = '0;
+-    assign bidir_sl = '0;
+-    assign bidir_ie = ~bidir_oe;
+-    assign bidir_pu = '0;
+-    assign bidir_pd = '0;
+-    
+-    logic _unused;
+-    assign _unused = &bidir_in;
+-
+-    logic [NUM_BIDIR_PADS-1:0] count;
+-
+-    always_ff @(posedge clk) begin
+-        if (!rst_n) begin
+-            count <= '0;
+-        end else begin
+-            if (&input_in) begin
+-                count <= count + 1;
+-            end
+-        end
+-    end
+-
+-    logic [7:0] sram_0_out;
+-
+-    `gf180mcu_xxx_ip_sram__sram512x8m8wm1 sram_0 (
+-        `ifdef USE_POWER_PINS
+-        .VDD  (VDD),
+-        .VSS  (VSS),
+-        `endif
+-
+-        .CLK  (clk),
+-        .CEN  (1'b1),
+-        .GWEN (1'b0),
+-        .WEN  (8'b0),
+-        .A    ('0),
+-        .D    ('0),
+-        .Q    (sram_0_out)
+-    );
++    // Array dimension of the taped-out chip
++    localparam N = 8;
+ 
+-    logic [7:0] sram_1_out;
+-
+-    `gf180mcu_xxx_ip_sram__sram512x8m8wm1 sram_1 (
+-        `ifdef USE_POWER_PINS
+-        .VDD  (VDD),
+-        .VSS  (VSS),
+-        `endif
+-
+-        .CLK  (clk),
+-        .CEN  (1'b1),
+-        .GWEN (1'b0),
+-        .WEN  (8'b0),
+-        .A    ('0),
+-        .D    ('0),
+-        .Q    (sram_1_out)
+-    );
++    // Number of bidirectional pads used by the design
++    localparam USED = 4;
++
++    // SPI data output values from the accelerator
++    wire [1:0] spi_io_out;
++
++    // SPI data output enables from the accelerator
++    wire [1:0] spi_io_oe;
++
++    // Status flags from the accelerator
++    wire done;
++    wire busy;
++
++    // Chip select idles high, so an unconnected chip stays deselected
++    assign input_pu = {{(NUM_INPUT_PADS-2){1'b0}}, 2'b10};
++
++    // Every other input idles low
++    assign input_pd = {{(NUM_INPUT_PADS-2){1'b1}}, 2'b01};
++
++    // Output values: busy, done, SPI data, zero on unused pads
++    assign bidir_out = {{(NUM_BIDIR_PADS-USED){1'b0}}, busy, done, spi_io_out};
+ 
+-    assign bidir_out = count ^ {24'd0, sram_0_out, sram_1_out};
++    // Status pads always drive, SPI pads drive on request, unused pads never drive
++    assign bidir_oe = {{(NUM_BIDIR_PADS-USED){1'b0}}, 2'b11, spi_io_oe};
++
++    // Only the SPI pads listen, and only while they are not driving
++    assign bidir_ie = {{(NUM_BIDIR_PADS-2){1'b0}}, ~spi_io_oe};
++
++    // Schmitt trigger inputs on the SPI pads
++    assign bidir_cs = {{(NUM_BIDIR_PADS-2){1'b0}}, 2'b11};
++
++    // Slow slew everywhere, the SPI clock is only a few MHz
++    assign bidir_sl = {NUM_BIDIR_PADS{1'b1}};
++
++    // No pull-ups on the bidirectional pads
++    assign bidir_pu = {NUM_BIDIR_PADS{1'b0}};
++
++    // Pull-downs keep the SPI data lines and the unused pads from floating
++    assign bidir_pd = {{(NUM_BIDIR_PADS-USED){1'b1}}, 2'b00, 2'b11};
++
++    // Sink for the pad inputs the design does not use
++    wire unused = &{1'b0, input_in[NUM_INPUT_PADS-1:2], bidir_in[NUM_BIDIR_PADS-1:2]};
++
++    // This contains the instantiation for the systolic accelerator
++    systolic_top #(.N(N)) u_systolic (
++        .clk        (clk),
++        .rst_n      (rst_n),
++        .spi_sclk   (input_in[0]),
++        .spi_cs_n   (input_in[1]),
++        .spi_io_in  (bidir_in[1:0]),
++        .spi_io_out (spi_io_out),
++        .spi_io_oe  (spi_io_oe),
++        .done       (done),
++        .busy       (busy)
++    );
+ 
+ endmodule
+ 

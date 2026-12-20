@@ -1,0 +1,6 @@
+/final/chip_top.gds
+/.claude/
+/CLAUDE_CODE_PROMPT.md
+__pycache__/
+*.vcd
+*.vvp
